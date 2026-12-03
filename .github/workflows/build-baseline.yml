@@ -76,7 +76,13 @@ jobs:
           du -h out/*
           echo "APK bytes: $(stat -c %s out/Tovarish-Test-debug.apk)" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
-        if: github.event_name == 'workflow_dispatch' && inputs.upload_apk
+        # Explicit owner-requested development artifact for this integration PR only.
+        if: >-
+          (github.event_name == 'workflow_dispatch' && inputs.upload_apk) ||
+          (github.event_name == 'pull_request' &&
+           github.event.pull_request.number == 3 &&
+           github.event.pull_request.head.repo.full_name == github.repository &&
+           github.head_ref == 'audit/phase2-geniex')
         with:
           name: Tovarish-download-diagnostics
           path: out/
