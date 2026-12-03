@@ -1075,14 +1075,13 @@ class MainActivity : FragmentActivity() {
                 return@setOnClickListener
             }
 
-            modelScope.launch {
+            modelScope.launch(if (isLoadLlmModel) Dispatchers.Main.immediate else Dispatchers.IO) {
                 try {
-                    val selectModelData = modelList.first { it.id == selectModelId }
-                    val isNpu = ModelManagerWrapper.getPaths(selectModelData.modelName)?.runtime_id == "qairt"
-                    Log.d(TAG, "isNpu: $isNpu")
-
                     val sb = StringBuilder()
                     if (isLoadVlmModel) {
+                        val selectModelData = modelList.first { it.id == selectModelId }
+                        val isNpu = ModelManagerWrapper.getPaths(selectModelData.modelName)?.runtime_id == "qairt"
+                        Log.d(TAG, "isNpu: $isNpu")
                         val contents =
                             savedImageFiles
                                 .map {
@@ -1234,8 +1233,8 @@ class MainActivity : FragmentActivity() {
                     ).show()
                 return@setOnClickListener
             }
-            // Stop streaming
-            modelScope.launch {
+            // Send text STOP in the same main-thread order as GENERATE.
+            modelScope.launch(if (isLoadLlmModel) Dispatchers.Main.immediate else Dispatchers.IO) {
                 if (isLoadVlmModel) {
                     vlmWrapper.stopStream()
                 } else if (isLoadLlmModel) {

@@ -39,7 +39,7 @@ class TextInferenceService : Service() {
     private val serial = Mutex()
     private val ready = CompletableDeferred<Unit>()
     @Volatile private var engine: LlmWrapper? = null
-    @Volatile private var generating = false
+    private val requests = InferenceRequests()
     private val history = arrayListOf<ChatMessage>()
     private fun memoryReport(): String {
         val info = android.os.Debug.MemoryInfo()
@@ -56,7 +56,10 @@ class TextInferenceService : Service() {
         val id = msg.arg1
         val args = Bundle(msg.data)
         val reply = msg.replyTo
-        if (reply != null) scope.launch {
+        if (reply == null) return@Handler true
+        if (op == InferenceProtocol.STOP) requests.stop(msg.arg2)
+        val generation = if (op == InferenceProtocol.GENERATE) requests.begin(id) else null
+        scope.launch {
             fun send(kind: String, text: String = "") {
                 val response = Message.obtain(null, 0)
                 response.arg1 = id
@@ -68,7 +71,6 @@ class TextInferenceService : Service() {
             }
             try {
                 if (op == InferenceProtocol.STOP) {
-                    if (generating) engine?.stopStream()
                     send("done")
                 } else serial.withLock {
                     withTimeout(30_000) { ready.await() }
@@ -92,43 +94,48 @@ class TextInferenceService : Service() {
                             send("memory", memoryReport())
                         }
                         InferenceProtocol.GENERATE -> {
+                            val request = checkNotNull(generation) { "A generation request is already in progress" }
                             val current = checkNotNull(engine) { "No model loaded" }
                             val user = requireNotNull(args.getString("prompt"))
                             check(user.length <= 32768) { "Prompt too long" }
                             val previousSize = history.size
-                            history.add(ChatMessage("user", user))
                             val output = StringBuilder()
+                            var profile: String? = null
                             var completed = false
-                            generating = true
                             try {
-                                val formatted = current.applyChatTemplate(history.toTypedArray(), null,
-                                    args.getBoolean("thinking")).getOrThrow()
-                                current.generateStreamFlow(formatted.formattedText,
-                                    GenerationConfigSample(maxTokens = args.getInt("maxTokens", 2048).coerceIn(1, 2048)).toGenerationConfig()).collect { event ->
-                                    when (event) {
-                                        is LlmStreamResult.Token -> {
-                                            output.append(event.text)
-                                            send("token", event.text)
+                                val finished = request.run(stopNative = { current.stopStream() }) {
+                                    history.add(ChatMessage("user", user))
+                                    val formatted = current.applyChatTemplate(history.toTypedArray(), null,
+                                        args.getBoolean("thinking")).getOrThrow()
+                                    current.generateStreamFlow(formatted.formattedText,
+                                        GenerationConfigSample(maxTokens = args.getInt("maxTokens", 2048).coerceIn(1, 2048)).toGenerationConfig()).collect { event ->
+                                        when (event) {
+                                            is LlmStreamResult.Token -> request.publish {
+                                                output.append(event.text)
+                                                send("token", event.text)
+                                            }
+                                            is LlmStreamResult.Completed -> {
+                                                val p = event.profile
+                                                profile = String.format(Locale.US,
+                                                    "TTFT: %.2f ms; Prompt Tokens: %s; Prefilling Speed: %.2f tok/s\nGenerated Tokens: %s; Decoding Speed: %.2f tok/s",
+                                                    p.ttftMs, p.promptTokens, p.prefillSpeed, p.generatedTokens, p.decodingSpeed)
+                                            }
+                                            is LlmStreamResult.Error -> throw event.throwable
                                         }
-                                        is LlmStreamResult.Completed -> {
-                                            history.add(ChatMessage("assistant", output.toString()))
-                                            completed = true
-                                            val p = event.profile
-                                            send("profile", String.format(Locale.US,
-                                                "TTFT: %.2f ms; Prompt Tokens: %s; Prefilling Speed: %.2f tok/s\nGenerated Tokens: %s; Decoding Speed: %.2f tok/s",
-                                                p.ttftMs, p.promptTokens, p.prefillSpeed, p.generatedTokens, p.decodingSpeed))
-                                        }
-                                        is LlmStreamResult.Error -> throw event.throwable
                                     }
                                 }
-                                check(completed) { "Generation stopped before completion" }
-                                send("memory", memoryReport())
+                                if (finished) {
+                                    val stats = checkNotNull(profile) { "Generation stopped before completion" }
+                                    history.add(ChatMessage("assistant", output.toString()))
+                                    completed = true
+                                    send("profile", stats)
+                                    send("memory", memoryReport())
+                                }
                             } finally {
-                                generating = false
-                                if (!completed) {
-                                    while (history.size > previousSize) history.removeAt(history.lastIndex)
-                                    // Clear native conversation state before any retry.
-                                    current.reset()
+                                if (!completed && history.size > previousSize) {
+                                    history.removeAt(history.lastIndex)
+                                    // Wait for this worker before touching its native conversation state.
+                                    withContext(NonCancellable) { current.reset() }
                                 }
                             }
                         }
@@ -143,9 +150,11 @@ class TextInferenceService : Service() {
                         }
                         else -> error("Unknown inference operation")
                     }
-                    send("done")
                 }
+                generation?.let(requests::finish)
+                if (op != InferenceProtocol.STOP) send("done")
             } catch (e: Exception) {
+                generation?.let(requests::finish)
                 runCatching { send("error", e.message ?: e.javaClass.simpleName) }
             }
         }
@@ -175,6 +184,7 @@ internal class TextInferenceClient(private val context: Context, private val onL
     private var binding = false
     private var connected = CompletableDeferred<Messenger>()
     private var nextId = 0
+    private var generationId: Int? = null
     private val pending = mutableMapOf<Int, Channel<Bundle>>()
     private val receiver = Messenger(Handler(Looper.getMainLooper()) { msg ->
         pending[msg.arg1]?.trySend(Bundle(msg.data))
@@ -200,6 +210,7 @@ internal class TextInferenceClient(private val context: Context, private val onL
     fun close() {
         val failure = IllegalStateException("Inference process disconnected")
         remote = null
+        generationId = null
         connected.completeExceptionally(failure)
         pending.values.forEach { it.close(failure) }
         pending.clear()
@@ -220,6 +231,7 @@ internal class TextInferenceClient(private val context: Context, private val onL
     }
     suspend fun call(op: Int, args: Bundle = Bundle(), event: (Bundle) -> Unit = {}) =
         withContext(Dispatchers.Main.immediate) {
+            val stopping = if (op == InferenceProtocol.STOP) generationId ?: return@withContext else null
             val target = try {
                 if (op == InferenceProtocol.LOAD) connect()
                 else checkNotNull(remote) { "Inference process not connected" }
@@ -228,11 +240,16 @@ internal class TextInferenceClient(private val context: Context, private val onL
                 throw e
             }
             val id = ++nextId
+            if (op == InferenceProtocol.GENERATE) {
+                check(generationId == null) { "A generation request is already in progress" }
+                generationId = id
+            }
             val responses = Channel<Bundle>(Channel.UNLIMITED)
             pending[id] = responses
             try {
                 val request = Message.obtain(null, op)
                 request.arg1 = id
+                if (stopping != null) request.arg2 = stopping
                 request.replyTo = receiver
                 request.data = args
                 target.send(request)
@@ -251,6 +268,7 @@ internal class TextInferenceClient(private val context: Context, private val onL
                 if (e is TimeoutCancellationException || e is android.os.RemoteException) lost()
                 throw e
             } finally {
+                if (generationId == id) generationId = null
                 pending.remove(id)
                 responses.close()
             }
