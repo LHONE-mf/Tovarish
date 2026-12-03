@@ -35,6 +35,19 @@ jobs:
       - name: Build debug APK and run JVM tests
         working-directory: android
         run: gradle --no-daemon testDebugUnitTest assembleDebug
+      - name: Check compiled Kotlin module boundaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -d '' classes < <(find android/build -type f \
+            -path '*/com/geniex/demo/*.class' \
+            \( -name 'InferenceRequests*.class' -o -name 'TextInferenceClient*.class' \
+               -o -name 'TextInferenceService*.class' -o -name 'TextBenchmarkKt*.class' \) -print0)
+          test "${#classes[@]}" -gt 4
+          jdeps --ignore-missing-deps -filter:none -verbose:class "${classes[@]}" > "$RUNNER_TEMP/tovarish-dependencies.txt"
+          if grep -E 'InferenceRequests.* -> +android\.| -> +com\.geniex\.demo\.MainActivity| -> +android\.(view|widget)\.' "$RUNNER_TEMP/tovarish-dependencies.txt"; then
+            exit 1
+          fi
       - name: Package test artifact and provenance
         run: |
           set -euo pipefail
