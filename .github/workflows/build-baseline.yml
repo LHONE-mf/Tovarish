@@ -1,0 +1,91 @@
+name: Build Tovarish APK
+on:
+  pull_request:
+    paths:
+      - 'android/**'
+      - '.github/workflows/build-baseline.yml'
+  workflow_dispatch:
+    inputs:
+      upload_apk:
+        description: Upload the signed development APK for manual acceptance
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools'
+      - name: Install Android SDK components
+        run: sdkmanager 'platforms;android-34' 'build-tools;34.0.0' 'ndk;27.3.13750724'
+      - name: Build debug APK and run JVM tests
+        working-directory: android
+        run: gradle --no-daemon testDebugUnitTest assembleDebug
+      - name: Check compiled Kotlin module boundaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -d '' classes < <(find android/build -type f \
+            -path '*/com/geniex/demo/*.class' \
+            \( -name 'InferenceRequests*.class' -o -name 'TextInferenceClient*.class' \
+               -o -name 'TextInferenceService*.class' -o -name 'TextBenchmarkKt*.class' \) -print0)
+          test "${#classes[@]}" -gt 4
+          jdeps --ignore-missing-deps -filter:none -verbose:class "${classes[@]}" > "$RUNNER_TEMP/tovarish-dependencies.txt"
+          if grep -E 'InferenceRequests.* -> +android\.| -> +com\.geniex\.demo\.MainActivity| -> +android\.(view|widget)\.' "$RUNNER_TEMP/tovarish-dependencies.txt"; then
+            exit 1
+          fi
+      - name: Package test artifact and provenance
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          # This public development key is deliberately NOT a production signing key.
+          # The development package must never share an ID or certificate with production.
+          umask 077
+          keyfile="$(mktemp "$RUNNER_TEMP/tovarish-signing.XXXXXX")"
+          trap 'rm -f "$keyfile"' EXIT
+          base64 --decode .github/keys/tovarish-public-development.p12.b64 > "$keyfile"
+          EXPECTED=f6bac2653b36a419baa0fe5ab3fd5526bb958dd8ee8332c1ec0fe7ae1d0602bc
+          ACTUAL=$(keytool -exportcert -keystore "$keyfile" -storetype PKCS12 -alias tovarish-dev-public -storepass android | sha256sum | cut -d' ' -f1)
+          test "$ACTUAL" = "$EXPECTED"
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" sign --ks "$keyfile" --ks-type PKCS12 --ks-key-alias tovarish-dev-public --ks-pass pass:android --key-pass pass:android --out out/Tovarish-Test-debug.apk android/build/outputs/apk/debug/app-debug.apk
+          ACTUAL=$("$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --print-certs out/Tovarish-Test-debug.apk | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')
+          test "$ACTUAL" = "$EXPECTED"
+          rm -f out/*.idsig
+          cp android/QUALCOMM-LICENSE.txt out/QUALCOMM-LICENSE.txt
+          cp android/UPSTREAM_COMMIT out/upstream-commit.txt
+          git rev-parse HEAD > out/source-commit.txt
+          "$ANDROID_HOME/build-tools/34.0.0/aapt" dump badging out/Tovarish-Test-debug.apk > out/apk-info.txt
+          grep -F "application-label:'Tovarish Dev'" out/apk-info.txt
+          grep -F "package: name='com.geniex.demo.tovarish.stabletest'" out/apk-info.txt
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose --print-certs out/Tovarish-Test-debug.apk
+          (cd out && sha256sum Tovarish-Test-debug.apk > SHA256SUMS.txt)
+          du -h out/*
+          echo "APK bytes: $(stat -c %s out/Tovarish-Test-debug.apk)" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        # Explicit owner-requested development artifact for this integration PR only.
+        if: >-
+          (github.event_name == 'workflow_dispatch' && inputs.upload_apk) ||
+          (github.event_name == 'pull_request' &&
+           github.event.pull_request.number == 3 &&
+           github.event.pull_request.head.repo.full_name == github.repository &&
+           github.head_ref == 'audit/phase2-geniex')
+        with:
+          name: Tovarish-download-diagnostics
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
